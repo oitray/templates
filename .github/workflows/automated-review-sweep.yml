@@ -1,0 +1,139 @@
+name: Automated review sweep (reusable)
+
+# Scheduled backstop for automated-review.yml. A push made with a workflow's
+# GITHUB_TOKEN fires no workflow run, and a write-access push keeps auto-merge
+# armed, so an armed PR can move to a head nobody reviewed. For every open PR
+# with auto-merge armed, this disarms it unless the PR targets the default
+# branch and its current head SHA has a trusted PASS record.
+#
+# Trusted PASS record: a completed Actions run of the caller's review workflow
+# (input review_workflow_path) with event pull_request_target, head_sha equal
+# to the PR head (GitHub sets it to the PR head on pull_request_target runs),
+# no linked PR other than this one into the default branch, display title
+#   automated-review PR #<number> @ <head sha>
+# and a successful job named "automated-review PASS <head sha>". A PR cannot
+# create a run with that path and event; checks and statuses are never read.
+# Residual (same class as any writer adding a workflow): a writer can push a
+# branch with an edited caller and open a second PR from the same head into it;
+# that run comes from the writable branch copy and can fake the record. A
+# writer can already arm or merge with their own workflow today.
+#
+# It never arms or merges. In report mode it only lists what it would disarm.
+# Callers run it on schedule (it then runs from the default branch).
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: report
+      review_workflow_path:
+        type: string
+        required: true
+      max_run_pages:
+        type: number
+        default: 5
+    secrets:
+      merge_token:
+        required: false
+
+permissions: {}
+
+jobs:
+  sweep:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ inputs.mode != 'gate' }}
+    timeout-minutes: 15
+    concurrency:
+      group: automated-review-sweep-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Disarm armed PRs without a trusted PASS on their head
+        env:
+          READ_TOKEN: ${{ github.token }}
+          WRITE_TOKEN: ${{ secrets.merge_token || github.token }}
+          MODE_INPUT: ${{ inputs.mode }}
+          REVIEW_PATH: ${{ inputs.review_workflow_path }}
+          MAX_PAGES: ${{ inputs.max_run_pages }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          if [ "$MODE_INPUT" = "gate" ]; then MODE=gate; else MODE=report; fi
+          fail() { echo "::error::$1"; if [ "$MODE" = gate ]; then exit 1; fi; exit 0; }
+          [[ "$REVIEW_PATH" =~ ^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$ ]] || fail "invalid review_workflow_path"
+          [[ "$MAX_PAGES" =~ ^[0-9]+$ ]] || MAX_PAGES=5
+          DEFAULT_BRANCH=$(GH_TOKEN="$READ_TOKEN" gh api "repos/$REPO" --jq .default_branch) || fail "could not read the default branch"
+          [ -n "$DEFAULT_BRANCH" ] || fail "no default branch"
+
+          if ! prs=$(GH_TOKEN="$READ_TOKEN" gh api --paginate --slurp "repos/$REPO/pulls?state=open&per_page=100"); then
+            fail "could not list open PRs"
+          fi
+          armed=$(jq -c '[add // [] | .[] | select(.auto_merge != null)
+                          | {number, sha: .head.sha, base: .base.ref}]' <<<"$prs")
+          if [ "$(jq length <<<"$armed")" = 0 ]; then
+            echo "No armed PRs."
+            exit 0
+          fi
+
+          workflow_file=${REVIEW_PATH##*/}
+          runs='[]'
+          page=1
+          while [ "$page" -le "$MAX_PAGES" ]; do
+            if ! chunk=$(GH_TOKEN="$READ_TOKEN" gh api \
+                "repos/$REPO/actions/workflows/$workflow_file/runs?event=pull_request_target&status=completed&per_page=100&page=$page"); then
+              runs=null
+              break
+            fi
+            runs=$(jq -c --argjson c "$chunk" '. + ($c.workflow_runs // [])' <<<"$runs")
+            [ "$(jq '.workflow_runs // [] | length' <<<"$chunk")" -eq 100 ] || break
+            page=$((page + 1))
+          done
+
+          has_pass() {
+            local number=$1 sha=$2 title ids id jobs
+            [ "$runs" != null ] || return 1
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+            title="automated-review PR #$number @ $sha"
+            ids=$(jq -r --arg t "$title" --arg p "$REVIEW_PATH" --arg b "$DEFAULT_BRANCH" --arg sha "$sha" \
+                --argjson n "$number" '
+              .[] | select(.event == "pull_request_target" and .path == $p and .head_sha == $sha
+                           and .display_title == $t
+                           and ([.pull_requests[]? | select(.number != $n or .base.ref != $b)] | length) == 0)
+              | .id' <<<"$runs")
+            for id in $ids; do
+              jobs=$(GH_TOKEN="$READ_TOKEN" gh api --paginate --slurp "repos/$REPO/actions/runs/$id/jobs?per_page=100") || continue
+              if jq -e --arg n "automated-review PASS $sha" '
+                  [.[] | .jobs[]? | select(.conclusion == "success"
+                    and (.name == $n or (.name | endswith(" / " + $n))))] | length > 0' <<<"$jobs" >/dev/null; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          status=0
+          while read -r row; do
+            number=$(jq -r .number <<<"$row")
+            sha=$(jq -r .sha <<<"$row")
+            base=$(jq -r .base <<<"$row")
+            if [ "$base" = "$DEFAULT_BRANCH" ] && has_pass "$number" "$sha"; then
+              echo "PR #$number: armed at $sha with a trusted PASS; kept."
+              continue
+            fi
+            if [ "$MODE" != gate ]; then
+              echo "PR #$number: armed at $sha with no trusted PASS (base $base); report mode, would disarm."
+              continue
+            fi
+            if GH_TOKEN="$WRITE_TOKEN" gh pr merge "$number" --repo "$REPO" --disable-auto; then
+              echo "PR #$number: disarmed (no trusted PASS on $sha, base $base)."
+            else
+              echo "::error::PR #$number: could not disarm."
+              status=1
+            fi
+          done < <(jq -c '.[]' <<<"$armed")
+          exit "$status"

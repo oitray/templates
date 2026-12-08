@@ -1,0 +1,48 @@
+# Caller for repos on oitray/templates: save as .github/workflows/automated-review.yml.
+# Mode: report. Replace PINNED_SHA with the 40-char oitray/templates commit.
+# Report mode runs beside today's auto-merge caller; keep that file unchanged.
+name: Automated review
+run-name: "${{ github.event_name == 'pull_request_target' && format('automated-review PR #{0} @ {1}', github.event.pull_request.number, github.event.pull_request.head.sha) || 'automated-review sweep' }}"
+
+on:
+  pull_request_target:
+    types:
+      [
+        opened,
+        synchronize,
+        reopened,
+        ready_for_review,
+        labeled,
+        unlabeled,
+        converted_to_draft,
+      ]
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  review:
+    if: github.event_name == 'pull_request_target'
+    uses: oitray/templates/.github/workflows/automated-review.yml@PINNED_SHA
+    permissions:
+      checks: write
+      contents: write
+      pull-requests: write
+      statuses: read
+    with:
+      mode: report
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+  sweep:
+    if: github.event_name != 'pull_request_target'
+    uses: oitray/templates/.github/workflows/automated-review-sweep.yml@PINNED_SHA
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      mode: report
+      review_workflow_path: .github/workflows/automated-review.yml
