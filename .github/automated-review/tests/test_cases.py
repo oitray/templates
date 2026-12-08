@@ -462,6 +462,11 @@ def t_dependabot():
                                "needs": {"review": {"result": "skipped"}}})
     polls = sum(1 for c in d["calls"] if "graphql" in c["argv"])
     expect(polls == 4, f"Dependabot window used {polls} checks, not dependabot_attempts")
+    # the default Dependabot window fits inside the decide job's timeout
+    wf = yaml.safe_load(open(REVIEW))
+    ins = wf[True]["workflow_call"]["inputs"]
+    window = ins["dependabot_attempts"]["default"] * ins["poll_seconds"]["default"] / 60
+    expect(window + 5 <= wf["jobs"]["decide"]["timeout-minutes"], f"Dependabot window {window} min hits the job timeout")
     # no base required checks is fine (13 repos have none): the fixture has none
     # report mode: evaluates nothing, writes nothing
     d = run(REVIEW, "decide", {**dependabot_fixture(mode="report"), "needs": {"review": {"result": "skipped"}}})

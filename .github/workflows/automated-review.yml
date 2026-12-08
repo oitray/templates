@@ -377,7 +377,7 @@ jobs:
       && needs.review.result != 'cancelled'
     runs-on: ubuntu-latest
     continue-on-error: ${{ inputs.mode != 'gate' }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     concurrency:
       group: automated-review-decide-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: false
