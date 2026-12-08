@@ -1,5 +1,7 @@
 # Caller for repos on oitray/templates: save as .github/workflows/automated-review.yml.
 # Mode: report. Replace PINNED_SHA with the 40-char oitray/templates commit.
+# Use the same mode value in both jobs. Check: PASS success; FAIL and ERROR
+# neutral in report mode (never blocks).
 # Report mode runs beside today's auto-merge caller; keep that file unchanged.
 name: Automated review
 run-name: "${{ github.event_name == 'pull_request_target' && format('automated-review PR #{0} @ {1}', github.event.pull_request.number, github.event.pull_request.head.sha) || 'automated-review sweep' }}"

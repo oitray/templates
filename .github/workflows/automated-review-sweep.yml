@@ -19,6 +19,10 @@ name: Automated review sweep (reusable)
 # writer can already arm or merge with their own workflow today.
 #
 # It never arms or merges. In report mode it only lists what it would disarm.
+# Any value other than mode: gate is report mode; a value that is neither
+# report nor gate also posts a warning in the run summary. Use the same mode
+# value as the caller's review job (a gate review with a report sweep never
+# disarms).
 # Callers run it on schedule (it then runs from the default branch).
 
 on:
@@ -65,6 +69,12 @@ jobs:
           set -uo pipefail
           if [ "$MODE_INPUT" = "gate" ]; then MODE=gate; else MODE=report; fi
           fail() { echo "::error::$1"; if [ "$MODE" = gate ]; then exit 1; fi; exit 0; }
+          if [ "$MODE_INPUT" != gate ] && [ "$MODE_INPUT" != report ]; then
+            bad_mode=$(printf '%s' "$MODE_INPUT" | LC_ALL=C tr -c 'A-Za-z0-9._-' '?' | head -c 20)
+            note="invalid mode \"${bad_mode:-(empty)}\", treated as report"
+            echo "::warning::Automated review sweep: $note."
+            [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "- Warning: $note. Set mode: report or mode: gate." >> "$GITHUB_STEP_SUMMARY"
+          fi
           [[ "$REVIEW_PATH" =~ ^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$ ]] || fail "invalid review_workflow_path"
           [[ "$MAX_PAGES" =~ ^[0-9]+$ ]] || MAX_PAGES=5
           DEFAULT_BRANCH=$(GH_TOKEN="$READ_TOKEN" gh api "repos/$REPO" --jq .default_branch) || fail "could not read the default branch"

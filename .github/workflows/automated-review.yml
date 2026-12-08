@@ -29,7 +29,16 @@ name: Automated review (reusable)
 #
 # No check, status or review is ever trusted as approval: the merge decision is
 # made inside this run. Report mode posts the check and never arms, disarms,
-# merges or fails the caller. Any value other than mode: gate is report mode.
+# merges or fails the caller. Any value other than mode: gate is report mode;
+# a value that is neither report nor gate also posts a warning and titles the
+# check "Automated review: invalid mode, treated as report".
+#
+# Check conclusions:
+#   verdict                          report mode   gate mode
+#   PASS                             success       success
+#   FAIL                             neutral       failure
+#   ERROR (model error, missing key,
+#          partial diff)             neutral       failure
 # Tests: .github/automated-review/tests/run-tests.sh
 
 on:
@@ -88,8 +97,15 @@ jobs:
           ACTION: ${{ github.event.action }}
           EVENT_SHA: ${{ github.event.pull_request.head.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MODE_INPUT: ${{ inputs.mode }}
         run: |
           set -uo pipefail
+          # Expression == is case-insensitive, so mode: Gate reaches this job; only the
+          # exact value gate is gate mode.
+          if [ "$MODE_INPUT" != gate ]; then
+            echo "Mode is not exactly gate; report mode, nothing to guard."
+            exit 0
+          fi
           if ! pr=$(GH_TOKEN="$READ_TOKEN" gh api "repos/$REPO/pulls/$PR_NUMBER"); then
             echo "::warning::Could not read PR $PR_NUMBER; trying to disarm."
             GH_TOKEN="$WRITE_TOKEN" gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto || true
@@ -412,6 +428,13 @@ jobs:
           WEB_FLOW_ID=19864447
           if [ "$MODE_INPUT" = "gate" ]; then MODE=gate; else MODE=report; fi
           summary() { echo "$1"; [ -n "${GITHUB_STEP_SUMMARY:-}" ] && echo "- $1" >> "$GITHUB_STEP_SUMMARY"; return 0; }
+          MODE_NOTE=""
+          if [ "$MODE_INPUT" != gate ] && [ "$MODE_INPUT" != report ]; then
+            bad_mode=$(printf '%s' "$MODE_INPUT" | LC_ALL=C tr -c 'A-Za-z0-9._-' '?' | head -c 20)
+            MODE_NOTE="invalid mode \"${bad_mode:-(empty)}\", treated as report"
+            echo "::warning::Automated review: $MODE_NOTE."
+            summary "Warning: $MODE_NOTE. Set mode: report or mode: gate."
+          fi
           # report mode never fails the caller; gate mode fails closed
           end_error() { summary "$1"; if [ "$MODE" = gate ]; then exit 1; fi; exit 0; }
 
@@ -460,12 +483,26 @@ jobs:
 
           post_check() {
             local conclusion title text
+            # PASS: success. Gate mode: FAIL and ERROR post failure (neutral counts as
+            # passing for a required check). Report mode: FAIL and ERROR post neutral.
             case "$verdict" in
               PASS) conclusion=success; title="Automated review passed" ;;
-              FAIL) conclusion=failure; title="Automated review found problems" ;;
-              *) conclusion=neutral; title="Automated review did not run to a verdict" ;;
+              FAIL) title="Automated review found problems" ;;
+              *) title="Automated review did not run to a verdict" ;;
             esac
+            if [ "$verdict" != PASS ]; then
+              if [ "$MODE" = gate ]; then
+                conclusion=failure
+              else
+                conclusion=neutral
+                title="$title (report mode, not blocking)"
+              fi
+            fi
             text="Verdict $verdict on $X ($MODE mode). Findings and reasons are in the run summary."
+            if [ -n "$MODE_NOTE" ]; then
+              title="Automated review: invalid mode, treated as report"
+              text="Warning: $MODE_NOTE. $text"
+            fi
             if ! GH_TOKEN="$CHECK_TOKEN" gh api -X POST "repos/$REPO/check-runs" \
                 -f name=automated-review -f head_sha="$X" -f status=completed \
                 -f conclusion="$conclusion" -f details_url="$RUN_URL" \

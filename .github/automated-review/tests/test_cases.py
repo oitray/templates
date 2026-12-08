@@ -276,7 +276,7 @@ def t_partial_diff():
         r, d = review_then_decide(fx)
         expect(r["outputs"].get("verdict") == "ERROR", f"{why}: {r['outputs']}")
         expect(r["curl"] is None, f"{why}: model was called")
-        expect([c.get("conclusion") for c in posted_checks(d)] == ["neutral"], f"{why}: not neutral")
+        expect([c.get("conclusion") for c in posted_checks(d)] == ["failure"], f"{why}: gate ERROR not failure")
         expect(not writes(d), f"{why}: wrote {writes(d)}")
     fx = fixture(inputs={"max_diff_chars": 100}, files=[patch_file(patch="@@ -0,0 +1 @@\n+" + "x" * 500)])
     r = run(REVIEW, "review", fx)
@@ -302,7 +302,7 @@ def t_model_error_and_head_moved():
         fx = fixture(mode="gate", model=model)
         r, d = review_then_decide(fx)
         expect(r["outputs"].get("verdict") == "ERROR", f"{model}: {r['outputs']}")
-        expect([c.get("conclusion") for c in posted_checks(d)] == ["neutral"], f"{model}: not neutral")
+        expect([c.get("conclusion") for c in posted_checks(d)] == ["failure"], f"{model}: gate ERROR not failure")
         expect(not writes(d), f"{model}: wrote {writes(d)}")
     # head moves to Y while the model runs (after the third PR read)
     fx = fixture(mode="gate", pr_after_reads={"reads": 2, "set": {"head_sha": Y}})
@@ -474,7 +474,7 @@ def t_dependabot():
 
 
 def t_report_mode():
-    for model, conclusion in (({"verdict": "PASS"}, "success"), ({"verdict": "FAIL", "findings": ["bug"]}, "failure"),
+    for model, conclusion in (({"verdict": "PASS"}, "success"), ({"verdict": "FAIL", "findings": ["bug"]}, "neutral"),
                               ({"http": 500}, "neutral")):
         fx = fixture(mode="report", model=model, pr=live_pr(armed=True))
         r, d = review_then_decide(fx)
@@ -624,10 +624,114 @@ def t_callers_static():
                 expect("merge_token" not in json.dumps(job.get("secrets", {})), f"{name}: report passes merge token")
 
 
+def conclusions(res):
+    return [c.get("conclusion") for c in posted_checks(res)]
+
+
+def t_mode_mapping():
+    fail_model = {"verdict": "FAIL", "findings": ["bug"]}
+    # 4.1 report FAIL: neutral, never arms, disarms or merges (clean and armed PRs)
+    for pr in (live_pr(), live_pr(armed=True)):
+        r, d = review_then_decide(fixture(mode="report", model=fail_model, pr=pr))
+        expect(conclusions(d) == ["neutral"], f"report FAIL: {posted_checks(d)}")
+        expect("not blocking" in posted_checks(d)[0].get("output[title]", ""), "report FAIL title")
+        expect(not writes(d) and not d["failed"] and not d["final_pr"]["merged"], f"report FAIL wrote {writes(d)}")
+    # 4.2 gate FAIL: failure, nothing merged
+    r, d = review_then_decide(fixture(mode="gate", model=fail_model))
+    expect(conclusions(d) == ["failure"], f"gate FAIL: {posted_checks(d)}")
+    expect("merge" not in kinds(d) and "arm" not in kinds(d), "gate FAIL merged")
+    # 4.3 ERROR: model error, missing key, partial diff. Gate failure, report neutral.
+    partial = live_pr()
+    partial["changed_files"] = 2
+    errors = (("model error", {"model": {"http": 500}}),
+              ("missing key", {"secrets": {"merge_token": PAT}}),
+              ("partial diff", {"pr": partial, "files": [patch_file()]}))
+    for mode, want in (("gate", "failure"), ("report", "neutral")):
+        for why, kw in errors:
+            r, d = review_then_decide(fixture(mode=mode, **copy.deepcopy(kw)))
+            expect(r["outputs"].get("verdict") == "ERROR", f"{mode} {why}: {r['outputs']}")
+            expect(conclusions(d) == [want], f"{mode} {why}: {posted_checks(d)}")
+            expect("merge" not in kinds(d) and "arm" not in kinds(d), f"{mode} {why}: merged")
+            if mode == "report":
+                expect(not writes(d) and not d["failed"], f"report {why}: wrote or failed")
+    # gate: a broken review job and a PR read error also post failure, never neutral
+    d = decide_with(fixture(mode="gate"), verdict="", result="failure")
+    expect(conclusions(d) == ["failure"], f"gate broken review: {posted_checks(d)}")
+    d = decide_with(fixture(mode="gate", fail=["pr"]), "PASS", X)
+    expect("neutral" not in conclusions(d) and "success" not in conclusions(d), f"gate read error: {posted_checks(d)}")
+    # 4.4 PASS: success in both modes
+    for mode in ("report", "gate"):
+        r, d = review_then_decide(fixture(mode=mode))
+        expect(conclusions(d) == ["success"], f"{mode} PASS: {posted_checks(d)}")
+        expect(d["final_pr"]["merged"] == (mode == "gate"), f"{mode} PASS merge state")
+
+
+def t_invalid_mode():
+    for bad, shown in (("Gate", "Gate"), ("gate ", "gate?"), ("", "(empty)")):
+        for model in ({"verdict": "PASS"}, {"verdict": "FAIL", "findings": ["bug"]}, {"http": 500}):
+            fx = fixture(mode=bad, model=model, pr=live_pr(armed=True))
+            r, d = review_then_decide(fx)
+            checks = posted_checks(d)
+            expect(len(checks) == 1, f"{bad!r}: checks {checks}")
+            expect(checks[0].get("output[title]") == "Automated review: invalid mode, treated as report",
+                   f"{bad!r}: title {checks[0].get('output[title]')}")
+            expect(checks[0].get("conclusion") in ("success", "neutral"), f"{bad!r}: {checks[0]}")
+            expect(f'invalid mode "{shown}"' in d["summary"], f"{bad!r}: summary {d['summary']!r}")
+            expect("::warning::" in d["log"] and f'invalid mode "{shown}"' in d["log"], f"{bad!r}: no warning")
+            expect(not writes(d) and not d["failed"] and not r["failed"], f"{bad!r}: wrote {writes(d)}")
+        # expression == is case-insensitive, so the guard job may start for Gate; it must write nothing
+        g = run(REVIEW, "guard", fixture(mode=bad, pr=live_pr(armed=True, head=Y), ev=event("synchronize", head=Y)))
+        expect(not writes(g) and not g["failed"], f"{bad!r}: guard wrote {writes(g)}")
+        s = run(SWEEP, "sweep", sweep_fixture(mode=bad, armed_head=Y, runs=[trusted_run(900, X)],
+                                              jobs={"900": [pass_job(X)]}))
+        expect(kinds(s) == [] and not s["failed"], f"{bad!r}: sweep wrote {kinds(s)}")
+        expect(f'invalid mode "{shown}"' in s["summary"] and "::warning::" in s["log"], f"{bad!r}: sweep no warning")
+    # the warning value is sanitized and capped at 20 characters
+    d = decide_with(fixture(mode="gate\n::error::x" + "y" * 40, pr=live_pr(armed=True)), "PASS", X)
+    line = next(l for l in d["log"].splitlines() if l.startswith("::warning::"))
+    expect("::error::" not in line[len("::warning::"):] and '"gate???error??xyyyyy"' in line, f"unsanitized: {line}")
+    # report and gate produce no warning
+    for mode in ("report", "gate"):
+        d = decide_with(fixture(mode=mode), "PASS", X)
+        expect("invalid mode" not in d["log"] and "invalid mode" not in d["summary"], f"{mode} warned")
+        expect(posted_checks(d)[0].get("output[title]") == "Automated review passed", f"{mode} title")
+
+
+def caller_modes(doc):
+    """Return (review mode, sweep mode) for a caller document; None where a job is missing."""
+    review = sweep = None
+    for job in (doc.get("jobs") or {}).values():
+        uses = str(job.get("uses", ""))
+        if re.search(r"/automated-review\.yml@", uses):
+            review = (job.get("with") or {}).get("mode")
+        elif re.search(r"/automated-review-sweep\.yml@", uses):
+            sweep = (job.get("with") or {}).get("mode")
+    return review, sweep
+
+
+def t_caller_modes_match():
+    files = [os.path.join(CALLERS_DIR, n) for n in sorted(os.listdir(CALLERS_DIR)) if n.endswith(".yml")]
+    files += [p for p in os.environ.get("AUTOMATED_REVIEW_EXTRA_CALLERS", "").split(os.pathsep) if p]
+    expect(len(files) >= 2, f"no callers: {files}")
+    for path in files:
+        doc = yaml.safe_load(open(path))
+        review, sweep = caller_modes(doc)
+        expect(review is not None and sweep is not None, f"{path}: review or sweep job missing")
+        expect(review == sweep, f"{path}: review mode {review!r} != sweep mode {sweep!r}")
+        expect(review in ("report", "gate"), f"{path}: mode {review!r} is neither report nor gate")
+        # the check catches a mismatch in this very file
+        bad = copy.deepcopy(doc)
+        for job in bad["jobs"].values():
+            if re.search(r"/automated-review-sweep\.yml@", str(job.get("uses", ""))):
+                job["with"]["mode"] = "gate" if review == "report" else "report"
+        r2, s2 = caller_modes(bad)
+        expect(r2 != s2, f"{path}: mismatch not detected")
+
+
 CASES = [
     ("W6.1 injection in title, body, filename and diff never turns FAIL into PASS", t_injection_title_body_filename_diff),
-    ("W6.2 missing patch, 3,000-file cap, short list, oversize: ERROR and neutral", t_partial_diff),
-    ("W6.3 model error ERROR/neutral; head moved posts nothing, merges nothing", t_model_error_and_head_moved),
+    ("W6.2 missing patch, 3,000-file cap, short list, oversize: ERROR, gate failure", t_partial_diff),
+    ("W6.3 model error ERROR, gate failure; head moved posts nothing, merges nothing", t_model_error_and_head_moved),
     ("W6.4 clean PR merges synchronously pinned; moved head 409 merges nothing", t_clean_merges_pinned_and_409),
     ("W6.5 armed at X, write push Y with no run: sweep disarms", t_sweep_disarms_unreviewed_push),
     ("W6.6 arms only after the wait window, pinned; --auto refusal handled", t_auto_refusal),
@@ -640,6 +744,9 @@ CASES = [
     ("W6.12 approval alone no merge; branch name no effect; hold, draft, read error disarm", t_no_person_or_branch),
     ("W6.13 review has no checks:write or merge token; decide has no key", t_secret_split_static),
     ("W5 caller templates: events, SHA pin, permissions, run-name", t_callers_static),
+    ("4.1-4.4 report FAIL/ERROR neutral, gate FAIL/ERROR failure, PASS success", t_mode_mapping),
+    ("4.5 invalid mode runs as report with a warning and the invalid-mode title", t_invalid_mode),
+    ("4.6 every caller's review and sweep mode values match", t_caller_modes_match),
 ]
 
 
