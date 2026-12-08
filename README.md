@@ -128,10 +128,12 @@ This fork also hosts reusable workflows for oitray repositories and the OITApps 
 
 Check conclusions (`neutral` counts as passing for a required check, so gate mode never posts it):
 
-| Verdict                                        | Report mode                             | Gate mode |
-| ---------------------------------------------- | --------------------------------------- | --------- |
-| PASS                                           | `success`                               | `success` |
-| FAIL                                           | `neutral` ("report mode, not blocking") | `failure` |
-| ERROR (model error, missing key, partial diff) | `neutral`                               | `failure` |
+| Verdict                                        | Report mode                             | Gate mode                    |
+| ---------------------------------------------- | --------------------------------------- | ---------------------------- |
+| PASS                                           | `success`                               | `success`                    |
+| FAIL                                           | `neutral` ("report mode, not blocking") | `failure`                    |
+| ERROR (model error, missing key, partial diff) | `neutral`                               | `failure`, and the run fails |
+
+Job-level failure policy (`continue-on-error`) reads the exact mode from a small `mode` job, because GitHub expression `==` ignores case (`Gate` would otherwise count as gate there).
 
 The check is for visibility only; the merge decision is made inside the trusted run. Caller templates: `.github/automated-review/callers/`. Callers include the `edited` event so a PR retargeted into the default branch is re-reviewed. Tests: `.github/automated-review/tests/run-tests.sh` (fake `gh` and Messages API), run in CI by `.github/workflows/automated-review-tests.yml`.

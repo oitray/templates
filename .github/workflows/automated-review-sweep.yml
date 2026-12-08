@@ -44,10 +44,30 @@ on:
 permissions: {}
 
 jobs:
-  sweep:
+  mode:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    continue-on-error: ${{ inputs.mode != 'gate' }}
+    continue-on-error: true
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      report: ${{ steps.mode.outputs.report }}
+    steps:
+      # Expression == ignores case (mode: Gate == 'gate'), so job-level failure
+      # policy reads this exact shell comparison instead.
+      - name: Exact mode
+        id: mode
+        env:
+          MODE_INPUT: ${{ inputs.mode }}
+        run: |
+          if [ "$MODE_INPUT" = gate ]; then echo "report=false"; else echo "report=true"; fi >> "$GITHUB_OUTPUT"
+
+  sweep:
+    needs: mode
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    # Fails closed: tolerant only when the mode job confirmed report mode.
+    continue-on-error: ${{ needs.mode.outputs.report == 'true' }}
     timeout-minutes: 15
     concurrency:
       group: automated-review-sweep-${{ github.repository }}

@@ -500,9 +500,9 @@ def t_report_mode():
     d = decide_with(fixture(pr=live_pr(armed=True), fail=["pr", "check_post"]), "PASS", X)
     expect(not writes(d) and not d["failed"], "read error failed the caller in report mode")
     wf = yaml.safe_load(open(REVIEW))
-    for job in ("review", "decide"):
-        expect(str(wf["jobs"][job].get("continue-on-error")) == "${{ inputs.mode != 'gate' }}",
-               f"{job} can fail the caller in report mode")
+    expect(wf["jobs"]["review"].get("continue-on-error") is True, "review can fail the caller")
+    expect(str(wf["jobs"]["decide"].get("continue-on-error")) == "${{ needs.mode.outputs.report == 'true' }}"
+           and "mode" in wf["jobs"]["decide"]["needs"], "decide failure policy not from the exact mode")
 
 
 def t_second_check_not_trusted():
@@ -654,11 +654,16 @@ def t_mode_mapping():
             expect("merge" not in kinds(d) and "arm" not in kinds(d), f"{mode} {why}: merged")
             if mode == "report":
                 expect(not writes(d) and not d["failed"], f"report {why}: wrote or failed")
+            else:
+                expect(d["failed"], f"gate {why}: ERROR did not fail the run")
     # gate: a broken review job and a PR read error also post failure, never neutral
     d = decide_with(fixture(mode="gate"), verdict="", result="failure")
-    expect(conclusions(d) == ["failure"], f"gate broken review: {posted_checks(d)}")
+    expect(conclusions(d) == ["failure"] and d["failed"], f"gate broken review: {posted_checks(d)}")
     d = decide_with(fixture(mode="gate", fail=["pr"]), "PASS", X)
-    expect("neutral" not in conclusions(d) and "success" not in conclusions(d), f"gate read error: {posted_checks(d)}")
+    expect(conclusions(d) == ["failure"] and d["failed"], f"gate read error: {posted_checks(d)}")
+    # gate FAIL is a verdict, not an error: failure check, run not failed
+    r, d = review_then_decide(fixture(mode="gate", model=fail_model))
+    expect(not d["failed"], "gate FAIL failed the run")
     # 4.4 PASS: success in both modes
     for mode in ("report", "gate"):
         r, d = review_then_decide(fixture(mode=mode))
@@ -668,14 +673,15 @@ def t_mode_mapping():
 
 def t_invalid_mode():
     for bad, shown in (("Gate", "Gate"), ("gate ", "gate?"), ("", "(empty)")):
-        for model in ({"verdict": "PASS"}, {"verdict": "FAIL", "findings": ["bug"]}, {"http": 500}):
+        for model, want in (({"verdict": "PASS"}, "success"), ({"verdict": "FAIL", "findings": ["bug"]}, "neutral"),
+                            ({"http": 500}, "neutral")):
             fx = fixture(mode=bad, model=model, pr=live_pr(armed=True))
             r, d = review_then_decide(fx)
             checks = posted_checks(d)
             expect(len(checks) == 1, f"{bad!r}: checks {checks}")
             expect(checks[0].get("output[title]") == "Automated review: invalid mode, treated as report",
                    f"{bad!r}: title {checks[0].get('output[title]')}")
-            expect(checks[0].get("conclusion") in ("success", "neutral"), f"{bad!r}: {checks[0]}")
+            expect(checks[0].get("conclusion") == want, f"{bad!r} {model}: {checks[0]}")
             expect(f'invalid mode "{shown}"' in d["summary"], f"{bad!r}: summary {d['summary']!r}")
             expect("::warning::" in d["log"] and f'invalid mode "{shown}"' in d["log"], f"{bad!r}: no warning")
             expect(not writes(d) and not d["failed"] and not r["failed"], f"{bad!r}: wrote {writes(d)}")
@@ -686,6 +692,21 @@ def t_invalid_mode():
                                               jobs={"900": [pass_job(X)]}))
         expect(kinds(s) == [] and not s["failed"], f"{bad!r}: sweep wrote {kinds(s)}")
         expect(f'invalid mode "{shown}"' in s["summary"] and "::warning::" in s["log"], f"{bad!r}: sweep no warning")
+    # job-level failure policy uses the exact value: only gate is not report
+    for wf_path in (REVIEW, SWEEP):
+        for value, report in (("gate", "false"), ("Gate", "true"), ("gate ", "true"), ("", "true"), ("report", "true")):
+            ev_name = "pull_request_target" if wf_path == REVIEW else "schedule"
+            m = run(wf_path, "mode", {**fixture(mode=value), "event_name": ev_name})
+            expect(m["job_ran"] and m["outputs"].get("report") == report, f"{wf_path} mode job {value!r}: {m['outputs']}")
+        wf = yaml.safe_load(open(wf_path))
+        expect(wf["jobs"]["mode"].get("continue-on-error") is True and wf["jobs"]["mode"]["permissions"] == {},
+               f"{wf_path}: mode job can fail the caller or has permissions")
+        for name, job in wf["jobs"].items():
+            coe = str(job.get("continue-on-error", ""))
+            expect("inputs.mode" not in coe, f"{wf_path}/{name}: case-insensitive mode in continue-on-error")
+    sweep_job = yaml.safe_load(open(SWEEP))["jobs"]["sweep"]
+    expect(str(sweep_job.get("continue-on-error")) == "${{ needs.mode.outputs.report == 'true' }}",
+           "sweep failure policy not from the exact mode")
     # the warning value is sanitized and capped at 20 characters
     d = decide_with(fixture(mode="gate\n::error::x" + "y" * 40, pr=live_pr(armed=True)), "PASS", X)
     line = next(l for l in d["log"].splitlines() if l.startswith("::warning::"))

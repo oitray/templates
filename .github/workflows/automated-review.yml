@@ -13,6 +13,8 @@ name: Automated review (reusable)
 # so automated-review-sweep.yml can find trusted PASS records.
 #
 # Jobs:
+#   mode         no permissions. Outputs report=false only for exactly mode: gate
+#                (expression == ignores case); decide's failure policy reads it.
 #   guard        gate mode only. Holds the merge token, no Anthropic key.
 #                Disarms auto-merge at once on a new push, draft, hold or a
 #                moved head, before any review finishes.
@@ -39,6 +41,7 @@ name: Automated review (reusable)
 #   FAIL                             neutral       failure
 #   ERROR (model error, missing key,
 #          partial diff)             neutral       failure
+# Gate-mode ERROR also fails the run; report mode never fails the caller.
 # Tests: .github/automated-review/tests/run-tests.sh
 
 on:
@@ -77,6 +80,24 @@ on:
 permissions: {}
 
 jobs:
+  mode:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      report: ${{ steps.mode.outputs.report }}
+    steps:
+      # Expression == ignores case (mode: Gate == 'gate'), so job-level failure
+      # policy reads this exact shell comparison instead.
+      - name: Exact mode
+        id: mode
+        env:
+          MODE_INPUT: ${{ inputs.mode }}
+        run: |
+          if [ "$MODE_INPUT" = gate ]; then echo "report=false"; else echo "report=true"; fi >> "$GITHUB_OUTPUT"
+
   guard:
     if: >-
       inputs.mode == 'gate'
@@ -147,7 +168,8 @@ jobs:
           || (github.event.action == 'unlabeled' && github.event.label.name == 'hold')
           || (github.event.action == 'edited' && github.event.changes.base.ref.from != null))
     runs-on: ubuntu-latest
-    continue-on-error: ${{ inputs.mode != 'gate' }}
+    # Never fails the caller itself; in gate mode a broken review is ERROR in decide, which exits 1.
+    continue-on-error: true
     timeout-minutes: 20
     concurrency:
       group: automated-review-${{ github.repository }}-${{ github.event.pull_request.number }}
@@ -384,7 +406,7 @@ jobs:
         run: echo "PASS recorded for $SHA"
 
   decide:
-    needs: [guard, review]
+    needs: [mode, guard, review]
     if: >-
       always()
       && github.event_name == 'pull_request_target'
@@ -392,7 +414,8 @@ jobs:
       && github.event.pull_request.base.ref == github.event.repository.default_branch
       && needs.review.result != 'cancelled'
     runs-on: ubuntu-latest
-    continue-on-error: ${{ inputs.mode != 'gate' }}
+    # Fails closed: tolerant only when the mode job confirmed report mode.
+    continue-on-error: ${{ needs.mode.outputs.report == 'true' }}
     timeout-minutes: 60
     concurrency:
       group: automated-review-decide-${{ github.repository }}-${{ github.event.pull_request.number }}
@@ -572,7 +595,7 @@ jobs:
               force_disarm "$WRITE_TOKEN" "$why"
             fi
             summary "Not merging PR $PR_NUMBER: $why."
-            exit 0
+            exit "${3:-0}"
           }
 
           if [ "$path" = review ]; then
@@ -582,6 +605,8 @@ jobs:
               summary "No review in this run; nothing to merge."
               exit 0
             fi
+            # gate mode: ERROR fails the run (fail closed); FAIL is a verdict, not an error
+            [ "$verdict" != ERROR ] || hold_and_stop "$pr" "verdict ERROR on $X" 1
             [ "$verdict" = PASS ] || hold_and_stop "$pr" "verdict $verdict on $X"
           else
             X=$live_head
