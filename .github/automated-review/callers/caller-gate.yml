@@ -1,0 +1,55 @@
+# Caller for repos on oitray/templates: save as .github/workflows/automated-review.yml.
+# Mode: gate. Replace PINNED_SHA with the 40-char oitray/templates commit.
+# Use the same mode value in both jobs. Check: PASS success; FAIL and ERROR
+# failure in gate mode.
+# Gate mode replaces today's auto-merge caller: delete that file in the same PR.
+# Undo: set both `mode:` values back to report and restore the old caller.
+name: Automated review
+run-name: "${{ github.event_name == 'pull_request_target' && format('automated-review PR #{0} @ {1}', github.event.pull_request.number, github.event.pull_request.head.sha) || 'automated-review sweep' }}"
+
+on:
+  pull_request_target:
+    types:
+      [
+        opened,
+        synchronize,
+        reopened,
+        ready_for_review,
+        labeled,
+        unlabeled,
+        converted_to_draft,
+        edited,
+      ]
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  review:
+    if: github.event_name == 'pull_request_target'
+    uses: oitray/templates/.github/workflows/automated-review.yml@PINNED_SHA
+    permissions:
+      checks: write
+      contents: write
+      pull-requests: write
+      statuses: read
+    with:
+      mode: gate
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      merge_token: ${{ secrets.PROJECT_TOKEN }}
+
+  sweep:
+    if: github.event_name != 'pull_request_target'
+    uses: oitray/templates/.github/workflows/automated-review-sweep.yml@PINNED_SHA
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      mode: gate
+      review_workflow_path: .github/workflows/automated-review.yml
+    secrets:
+      merge_token: ${{ secrets.PROJECT_TOKEN }}

@@ -113,3 +113,27 @@ pnpm playwright codgen
 ## Contributing
 
 We welcome template contributions! If there's a Workers template you think would be valuable, please read our [contributing guide](./CONTRIBUTING.md) and open an issue or pull request.
+
+## OIT automated review and merge (reusable workflows)
+
+This fork also hosts reusable workflows for oitray repositories and the OITApps public repositories. Every same-repo pull request into a caller's default branch gets an automated review. There is no human review step: no person's approval is ever the gate, and branch names and changed paths are never consulted. Dependabot pull requests are the only exemption.
+
+| Workflow                                       | Role                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.github/workflows/automated-review.yml`       | Reviews the PR diff with Claude through the Anthropic Messages API (diff as data, no tools) and posts the `automated-review` check. In `mode: gate` it merges only when the review passes on the exact head SHA (synchronously with `--match-head-commit` when clean, or pinned auto-merge if other required checks are still pending at the end of the wait window). Truncated patches are an ERROR. Dependabot PRs skip the review and merge with `github.token` after an identity check; they are never armed. |
+| `.github/workflows/automated-review-sweep.yml` | Scheduled. Disarms any armed PR whose head has no trusted PASS run. Never merges.                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `.github/workflows/auto-merge.yml`             | Legacy reusable that arms every PR. Unchanged for today's callers until each moves to gate mode.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+
+`mode: report` (the default) posts the check and never arms, disarms, merges or fails the caller. `mode: gate` merges as above and fails closed. Any value other than exactly `gate` is report mode; a value that is neither `report` nor `gate` (for example `Gate`, `gate ` or empty) also posts a `::warning::` and a run-summary line naming the value, and titles the check "Automated review: invalid mode, treated as report". The sweep warns the same way. Use the same `mode:` value in the review and sweep jobs.
+
+Check conclusions (`neutral` counts as passing for a required check, so gate mode never posts it):
+
+| Verdict                                        | Report mode                             | Gate mode                    |
+| ---------------------------------------------- | --------------------------------------- | ---------------------------- |
+| PASS                                           | `success`                               | `success`                    |
+| FAIL                                           | `neutral` ("report mode, not blocking") | `failure`                    |
+| ERROR (model error, missing key, partial diff) | `neutral`                               | `failure`, and the run fails |
+
+Job-level failure policy (`continue-on-error`) reads the exact mode from a small `mode` job, because GitHub expression `==` ignores case (`Gate` would otherwise count as gate there).
+
+The check is for visibility only; the merge decision is made inside the trusted run. Caller templates: `.github/automated-review/callers/`. Callers include the `edited` event so a PR retargeted into the default branch is re-reviewed. Tests: `.github/automated-review/tests/run-tests.sh` (fake `gh` and Messages API), run in CI by `.github/workflows/automated-review-tests.yml`.
