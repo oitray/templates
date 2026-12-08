@@ -16,6 +16,7 @@ on:
         labeled,
         unlabeled,
         converted_to_draft,
+        edited,
       ]
   schedule:
     - cron: "7,22,37,52 * * * *"

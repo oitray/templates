@@ -60,18 +60,26 @@ def live_pr(head=X, draft=False, labels=(), armed=False, base="main", user=RAY, 
 
 
 def event(action="opened", head=X, draft=False, base="main", user=RAY, head_repo=REPO, label=None,
-          ref="fix/1gaf8yxdmac-widget"):
+          ref="fix/1gaf8yxdmac-widget", base_from=None):
     ev = {"action": action, "repository": {"default_branch": "main"},
           "pull_request": {"number": 7, "state": "open", "draft": draft, "user": dict(user),
                            "head": {"sha": head, "ref": ref, "repo": {"full_name": head_repo} if head_repo else None},
                            "base": {"ref": base}}}
     if label:
         ev["label"] = {"name": label}
+    if base_from:
+        ev["changes"] = {"base": {"ref": {"from": base_from}, "sha": {"from": OLD}}}
+    elif action == "edited":
+        ev["changes"] = {"title": {"from": "old title"}}
     return ev
 
 
-def patch_file(name="src/widget.py", patch="@@ -1 +1 @@\n-x = 1\n+x = 2"):
-    return {"filename": name, "status": "modified", "patch": patch}
+def patch_file(name="src/widget.py", patch="@@ -1 +1 @@\n-x = 1\n+x = 2", **counts):
+    lines = patch.split("\n")
+    adds = sum(1 for l in lines if l.startswith("+"))
+    dels = sum(1 for l in lines if l.startswith("-"))
+    return {"filename": name, "status": "modified", "patch": patch,
+            "additions": counts.get("additions", adds), "deletions": counts.get("deletions", dels)}
 
 
 def fixture(mode="report", action="opened", ev=None, pr=None, files=None, model=None, fail=(), needs=None,
@@ -80,7 +88,8 @@ def fixture(mode="report", action="opened", ev=None, pr=None, files=None, model=
     files = files if files is not None else [patch_file()]
     pr.setdefault("changed_files", len(files))
     fx = {"repo": REPO, "event_name": event_name, "event": ev or event(action),
-          "inputs": {"mode": mode, "poll_seconds": 0, "merge_attempts": 3, **(inputs or {})},
+          "inputs": {"mode": mode, "poll_seconds": 0, "merge_attempts": 3, "dependabot_attempts": 3,
+                     **(inputs or {})},
           "secrets": secrets if secrets is not None else {"ANTHROPIC_API_KEY": KEY, "merge_token": PAT},
           "needs": needs or {}, "fail": list(fail),
           "model": model or {"verdict": "PASS", "findings": []},
@@ -269,9 +278,23 @@ def t_partial_diff():
         expect(r["curl"] is None, f"{why}: model was called")
         expect([c.get("conclusion") for c in posted_checks(d)] == ["neutral"], f"{why}: not neutral")
         expect(not writes(d), f"{why}: wrote {writes(d)}")
-    fx = fixture(inputs={"max_diff_chars": 100}, files=[patch_file(patch="+" + "x" * 500)])
+    fx = fixture(inputs={"max_diff_chars": 100}, files=[patch_file(patch="@@ -0,0 +1 @@\n+" + "x" * 500)])
     r = run(REVIEW, "review", fx)
     expect(r["outputs"].get("verdict") == "ERROR" and r["curl"] is None, "oversized diff not ERROR")
+    # truncated or inconsistent patches: ERROR before the model sees a partial diff
+    full = "@@ -1,3 +1,3 @@\n a = 0\n-x = 1\n+x = 2\n b = 3"
+    for patch, counts, why in (
+            ("@@ -1,3 +1,3 @@\n a = 0\n-x = 1", {}, "hunk cut short"),
+            (full, {"additions": 40, "deletions": 1}, "lines missing against file additions"),
+            (full + "\n@@ -90,2 +90,2 @@\n-y", {}, "second hunk cut short"),
+            ("diff body without a hunk header", {}, "no hunk header")):
+        fx = fixture(mode="gate", files=[patch_file(patch=patch, **counts)])
+        r = run(REVIEW, "review", fx)
+        expect(r["outputs"].get("verdict") == "ERROR" and r["curl"] is None, f"{why}: {r['outputs']}")
+    for patch in (full, full + "\n", "@@ -1 +1 @@\n-x\n\\ No newline at end of file\n+y\n\\ No newline at end of file",
+                  "@@ -1,2 +1,0 @@\n-x\n-y\n@@ -10,0 +9,1 @@\n+z"):
+        r = run(REVIEW, "review", fixture(files=[patch_file(patch=patch)]))
+        expect(r["outputs"].get("verdict") == "PASS" and r["curl"], f"complete patch rejected: {patch!r}")
 
 
 def t_model_error_and_head_moved():
@@ -344,15 +367,20 @@ def t_sweep_disarms_unreviewed_push():
 
 
 def t_auto_refusal():
-    # other checks pending: arm with the SHA pin
+    # other checks pending the whole window: arm once, pinned, only after the last check
     fx = fixture(mode="gate", merge_states=["BLOCKED"])
     d = decide_with(fx)
-    arms = [c["argv"] for c in d["calls"] if "--auto" in c["argv"]]
-    expect(len(arms) == 1 and arms[0][arms[0].index("--match-head-commit") + 1] == X, f"not armed: {kinds(d)}")
-    # --auto refused (clean status), then CLEAN: falls back to the pinned synchronous merge
-    fx = fixture(mode="gate", fail=["auto_refused"], merge_states=["UNSTABLE", "CLEAN"])
+    arms = [i for i, c in enumerate(d["calls"]) if "--auto" in c["argv"]]
+    expect(len(arms) == 1, f"not armed exactly once: {kinds(d)}")
+    argv = d["calls"][arms[0]]["argv"]
+    expect(argv[argv.index("--match-head-commit") + 1] == X, "arm not pinned to X")
+    polls = sum(1 for c in d["calls"][:arms[0]] if "graphql" in c["argv"])
+    expect(polls == 3, f"armed after {polls} checks, not at the end of the window")
+    # pending, then CLEAN inside the window: synchronous pinned merge, never armed
+    fx = fixture(mode="gate", merge_states=["UNSTABLE", "BLOCKED", "CLEAN"])
     d = decide_with(fx)
-    expect(kinds(d)[-2:] == ["arm", "merge"] and d["final_pr"]["merged"], f"no fallback merge: {kinds(d)}")
+    expect(kinds(d)[-1:] == ["merge"] and "arm" not in kinds(d) and d["final_pr"]["merged"],
+           f"did not wait for CLEAN: {kinds(d)}")
     # refused and never CLEAN: left open and disarmed, job green, reason in the summary
     fx = fixture(mode="gate", fail=["auto_refused"], merge_states=["UNSTABLE"])
     d = decide_with(fx)
@@ -368,6 +396,16 @@ def t_non_default_base():
     fx = fixture(mode="gate", pr=live_pr(base="release"))
     d = decide_with(fx)
     expect("merge" not in kinds(d) and "arm" not in kinds(d), "armed a PR into a non-default base")
+
+
+def t_retarget_reviewed():
+    # retargeted from another branch into the default branch: reviewed fresh
+    fx = fixture(mode="gate", ev=event("edited", base_from="release"))
+    r, d = review_then_decide(fx)
+    expect(r["job_ran"] and r["outputs"].get("verdict") == "PASS", f"retarget not reviewed: {r['outputs']}")
+    expect(d["final_pr"]["merged"], "retargeted PR with a PASS did not merge")
+    # a title or body edit is not a new review
+    expect(not run(REVIEW, "review", fixture(ev=event("edited")))["job_ran"], "title edit re-reviewed")
 
 
 def t_forks_skipped():
@@ -413,6 +451,17 @@ def t_dependabot():
     d = run(REVIEW, "decide", {**dependabot_fixture(check_runs=[ci_run(status="in_progress", conclusion=None)]),
                                "needs": {"review": {"result": "skipped"}}})
     expect(not d["final_pr"]["merged"] and not d["failed"], "pending CI merged or failed loudly")
+    # Dependabot PRs are never armed, even when other checks stay pending
+    d = run(REVIEW, "decide", {**dependabot_fixture(merge_states=["BLOCKED"]),
+                               "needs": {"review": {"result": "skipped"}}})
+    expect("arm" not in kinds(d) and not d["final_pr"]["merged"] and not d["failed"], f"Dependabot armed: {kinds(d)}")
+    # the wait window for Dependabot CI is its own input
+    d = run(REVIEW, "decide", {**dependabot_fixture(merge_states=["BLOCKED"]),
+                               "inputs": {"mode": "gate", "poll_seconds": 0, "merge_attempts": 1,
+                                          "dependabot_attempts": 4},
+                               "needs": {"review": {"result": "skipped"}}})
+    polls = sum(1 for c in d["calls"] if "graphql" in c["argv"])
+    expect(polls == 4, f"Dependabot window used {polls} checks, not dependabot_attempts")
     # no base required checks is fine (13 repos have none): the fixture has none
     # report mode: evaluates nothing, writes nothing
     d = run(REVIEW, "decide", {**dependabot_fixture(mode="report"), "needs": {"review": {"result": "skipped"}}})
@@ -546,7 +595,7 @@ def t_callers_static():
         on = doc[True]
         types = set(on["pull_request_target"]["types"])
         expect(types == {"opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled",
-                         "converted_to_draft"}, f"{name}: types {types}")
+                         "converted_to_draft", "edited"}, f"{name}: types {types}")
         expect("schedule" in on and "pull_request" not in on, f"{name}: triggers {list(on)}")
         expect("automated-review PR #{0} @ {1}" in doc["run-name"], f"{name}: run-name")
         mode = "gate" if "gate" in name else "report"
@@ -576,9 +625,10 @@ CASES = [
     ("W6.3 model error ERROR/neutral; head moved posts nothing, merges nothing", t_model_error_and_head_moved),
     ("W6.4 clean PR merges synchronously pinned; moved head 409 merges nothing", t_clean_merges_pinned_and_409),
     ("W6.5 armed at X, write push Y with no run: sweep disarms", t_sweep_disarms_unreviewed_push),
-    ("W6.6 --auto refusal handled", t_auto_refusal),
+    ("W6.6 arms only after the wait window, pinned; --auto refusal handled", t_auto_refusal),
     ("W6.7 non-default base: not reviewed with secrets, not armed", t_non_default_base),
     ("W6.8 fork and deleted fork skipped before any secret", t_forks_skipped),
+    ("W6.8b retarget into the default branch is reviewed; other edits are not", t_retarget_reviewed),
     ("W6.9 Dependabot: no review, clearance merges with github.token, writer push denies", t_dependabot),
     ("W6.10 report mode never arms, disarms or merges; broken review never blocks", t_report_mode),
     ("W6.11 a second automated-review check from elsewhere arms nothing", t_second_check_not_trusted),

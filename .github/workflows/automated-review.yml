@@ -53,6 +53,9 @@ on:
       merge_attempts:
         type: number
         default: 30
+      dependabot_attempts:
+        type: number
+        default: 90
       poll_seconds:
         type: number
         default: 30
@@ -125,7 +128,8 @@ jobs:
       && github.event.pull_request.state == 'open'
       && github.event.pull_request.user.login != 'dependabot[bot]'
       && (contains(fromJSON('["opened","synchronize","reopened","ready_for_review"]'), github.event.action)
-          || (github.event.action == 'unlabeled' && github.event.label.name == 'hold'))
+          || (github.event.action == 'unlabeled' && github.event.label.name == 'hold')
+          || (github.event.action == 'edited' && github.event.changes.base.ref.from != null))
     runs-on: ubuntu-latest
     continue-on-error: ${{ inputs.mode != 'gate' }}
     timeout-minutes: 20
@@ -189,6 +193,47 @@ jobs:
                   raise RuntimeError("gh call failed")
               return json.loads(r.stdout)
 
+          HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+          def patch_complete(f):
+              # every hunk holds exactly the lines its header declares, and the
+              # +/- totals equal the file's additions and deletions
+              lines = f["patch"].split("\n")
+              adds = dels = 0
+              i = 0
+              if lines == [""]:
+                  return f.get("additions") == 0 and f.get("deletions") == 0
+              while i < len(lines):
+                  if lines[i] == "" and i == len(lines) - 1:
+                      break
+                  m = HUNK.match(lines[i])
+                  if not m:
+                      return False
+                  old = int(m.group(1) if m.group(1) is not None else 1)
+                  new = int(m.group(2) if m.group(2) is not None else 1)
+                  i += 1
+                  while (old > 0 or new > 0) and i < len(lines):
+                      line = lines[i]
+                      i += 1
+                      if line.startswith("\\"):
+                          continue
+                      if line.startswith("+"):
+                          new -= 1
+                          adds += 1
+                      elif line.startswith("-"):
+                          old -= 1
+                          dels += 1
+                      elif line.startswith(" ") or line == "":
+                          old -= 1
+                          new -= 1
+                      else:
+                          return False
+                  while i < len(lines) and lines[i].startswith("\\"):
+                      i += 1
+                  if old != 0 or new != 0:
+                      return False
+              return adds == f.get("additions") and dels == f.get("deletions")
+
           def live_pr():
               pr = gh("api", f"repos/{repo}/pulls/{number}")
               if pr.get("head", {}).get("sha") != sha:
@@ -221,6 +266,9 @@ jobs:
               missing = [f.get("filename", "?") for f in files if not isinstance(f.get("patch"), str)]
               if missing:
                   finish("ERROR", f"partial diff: {len(missing)} file(s) have no patch (binary, large or rename-only)")
+              incomplete = [f.get("filename", "?") for f in files if not patch_complete(f)]
+              if incomplete:
+                  finish("ERROR", f"partial diff: {len(incomplete)} patch(es) truncated or inconsistent with their counts")
               live_pr()
 
               data = json.dumps({
@@ -348,6 +396,7 @@ jobs:
           MODE_INPUT: ${{ inputs.mode }}
           METHOD: ${{ inputs.merge_method }}
           ATTEMPTS: ${{ inputs.merge_attempts }}
+          DEPENDABOT_ATTEMPTS: ${{ inputs.dependabot_attempts }}
           POLL: ${{ inputs.poll_seconds }}
           REVIEW_RESULT: ${{ needs.review.result }}
           VERDICT_RAW: ${{ needs.review.outputs.verdict }}
@@ -463,6 +512,9 @@ jobs:
 
           case "$METHOD" in merge|squash|rebase) ;; *) METHOD=invalid ;; esac
           [[ "$ATTEMPTS" =~ ^[0-9]+$ ]] || ATTEMPTS=30
+          if [ "$path" = dependabot ]; then
+            [[ "$DEPENDABOT_ATTEMPTS" =~ ^[0-9]+$ ]] && ATTEMPTS=$DEPENDABOT_ATTEMPTS || ATTEMPTS=90
+          fi
           [[ "$POLL" =~ ^[0-9]+$ ]] || POLL=30
 
           # every reason the PR may not merge now; empty means eligible
@@ -600,17 +652,19 @@ jobs:
                   hold_and_stop "$live" "merge conflicts"
                   ;;
                 BLOCKED|UNSTABLE|BEHIND|HAS_HOOKS)
+                  # Arming is persistent and a write-access push can keep it, so wait for
+                  # CLEAN first; arm (pinned) only on the last check, never for Dependabot.
                   if [ "$(jq -r '.auto_merge != null' <<<"$live")" = true ]; then
-                    summary "Already armed at $X; the sweep disarms it if the head changes."
+                    summary "Already armed at $X; the guard and sweep disarm it if the head changes."
                     exit 0
                   fi
-                  if [ "$tried_arm" = false ]; then
+                  if [ "$path" = review ] && [ "$attempt" -ge "$ATTEMPTS" ] && [ "$tried_arm" = false ]; then
                     tried_arm=true
                     if GH_TOKEN="$WRITE_TOKEN" gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --"$METHOD" --match-head-commit "$X"; then
-                      summary "Armed auto-merge at $X ($mss: other required checks pending)."
+                      summary "Armed auto-merge at $X ($mss after $attempt checks: other required checks pending)."
                       exit 0
                     fi
-                    echo "Auto-merge refused while $mss; waiting for CLEAN."
+                    echo "Auto-merge refused while $mss."
                   fi
                   ;;
                 *) echo "mergeStateStatus $mss; waiting." ;;
